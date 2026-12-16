@@ -17,6 +17,7 @@ import json
 import os
 import socket
 import sys
+import tempfile
 import threading
 import time
 from collections import defaultdict
@@ -263,26 +264,60 @@ def load_config() -> Config:
     return cfg
 
 
-def save_config(updates: dict) -> None:
-    """把 updates 合并到 config.json。空字符串字段表示"用默认值"。
+def _atomic_json(path: Path, data: dict, *, exclusive: bool = False) -> None:
+    """先写完同目录临时文件，再一次性发布，避免读到半份历史或配置。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            json.dump(data, out, indent=2, ensure_ascii=False)
+            out.write("\n")
+            out.flush()
+            os.fsync(out.fileno())
+        if exclusive:
+            os.link(name, path)
+        else:
+            os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
 
-    保留所有以 `_` 开头的字段（注释），只更新业务字段。
-    """
-    cfg_path = config_path()
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    # 读现有内容（保留注释字段和未涉及的字段）
-    if cfg_path.exists():
-        try:
-            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            raw = {}
-    else:
-        raw = json.loads(_DEFAULT_CONFIG_TEMPLATE)
-    raw.update(updates)
-    cfg_path.write_text(
-        json.dumps(raw, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
+
+@contextmanager
+def _history_lock(json_path: str):
+    path = Path(json_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with safe_file(str(path) + ".lock", "a"):
+        yield
+
+
+def save_config(updates: dict, *, use_existing: bool = False) -> None:
+    """将历史快照复制到新路径。配置保存成功前，原路径始终有效。"""
+    path = config_path()
+    raw = json.loads(path.read_text(encoding="utf-8") if path.exists() else _DEFAULT_CONFIG_TEMPLATE)
+    old = Config(raw)
+    new = Config({**raw, **updates})
+    source, target = old.json_path.resolve(), new.json_path.resolve()
+    if source == target:
+        _atomic_json(path, new._raw)
+        return
+    if target in (path.resolve(), new.csv_path.resolve()):
+        raise ValueError("历史文件须与配置文件和输入记录使用不同路径")
+    with _history_lock(str(source)):
+        if target.exists():
+            if not use_existing:
+                raise FileExistsError(target)
+            data = json.loads(target.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or data.get("schema", 1) not in (1, 2, SCHEMA_VERSION):
+                raise ValueError("目标文件不是支持的历史记录")
+            if data.get("schema", 1) == 1 and "daily" not in data:
+                raise ValueError("目标文件缺少历史数据")
+            if data.get("schema", 1) >= 2 and not isinstance(data.get("devices"), dict):
+                raise ValueError("目标文件缺少设备数据")
+            _aggregate(_migrate(data, new.device_id))
+        else:
+            snapshot = _ensure_json(str(source), old.device_id)
+            _atomic_json(target, snapshot, exclusive=True)
+        _atomic_json(path, new._raw)
 
 
 def lua_path() -> Path:
@@ -523,45 +558,12 @@ def _aggregate(state: dict) -> dict:
 
 
 def _ensure_json(json_path: str, device_id: str) -> dict:
-    """打开（或创建）JSON 文件，返回升级到 v3 的 state。
-
-    特殊处理：如果 json_path 不存在，但 config.json 指向了别的路径（热重载场景），
-    则不在旧路径创建文件，返回空状态让 processor 优雅退化。
-    """
-    from datetime import date as _date
-
-    if not os.path.exists(json_path) or os.path.getsize(json_path) == 0:
-        # 检查 config.json 是否指向了别的路径（设置刚改过、热重载中）
-        try:
-            cfg = load_config()
-            config_json_path = str(cfg.json_path)
-            if config_json_path != json_path and os.path.exists(config_json_path):
-                # config 已指向新路径且新路径存在 → 旧 processor 应该退役，不要在旧路径创建
-                print(f"[wc_core] JSON 路径已变更到 {config_json_path}，旧路径 {json_path} 不再创建")
-                return {
-                    "schema": SCHEMA_VERSION,
-                    "today": _date.today().isoformat(),
-                    "daily": {}, "monthly": {}, "yearly": {}, "total": 0,
-                    "devices": {device_id: _empty_device_node()},
-                }
-        except Exception:
-            pass  # config 读取失败，继续正常创建
-
-        # 正常首次运行或 config 未变 → 创建 JSON
-        os.makedirs(os.path.dirname(json_path) or ".", exist_ok=True)
-        state = {
-            "schema": SCHEMA_VERSION,
-            "today": _date.today().isoformat(),
-            "daily": {}, "monthly": {}, "yearly": {}, "total": 0,
-            "devices": {device_id: _empty_device_node()},
-        }
-        with safe_file(json_path, "w") as f:
-            json.dump(state, f, indent=2, ensure_ascii=False)
-        return state
-
-    with safe_file(json_path, "r") as f:
-        raw = json.load(f)
-    return _migrate(raw, device_id)
+    """读取 JSON 文件并升级到 v3；不存在时返回内存初始状态（由写入阶段原子落盘）。"""
+    try:
+        with open(json_path, encoding="utf-8") as src:
+            return _migrate(json.load(src), device_id)
+    except FileNotFoundError:
+        return _migrate({}, device_id)
 
 
 def _csv_signature(csv_path: str) -> str:
@@ -580,9 +582,10 @@ class DataProcessor:
     _instance_lock = threading.Lock()
     _process_lock = threading.Lock()  # 序列化 process_data，避免重入
 
-    def __init__(self, csv_path: str, json_path: str, device_id: str):
-        self.csv_path = csv_path
-        self.json_path = json_path
+    def __init__(self, csv_path: str, json_path: str, device_id: str, *, managed: bool = False):
+        self.managed = managed
+        self.csv_path = os.fspath(csv_path)
+        self.json_path = os.fspath(json_path)
         self.device_id = device_id
 
     # -------- 数据读取 --------
@@ -597,7 +600,9 @@ class DataProcessor:
     def process_data(self) -> dict:
         """读取 CSV 增量，检测日期翻转，写回 JSON，返回最新聚合视图。"""
         from datetime import date as _date
-        with self._process_lock:
+        with self._process_lock, _history_lock(self.json_path):
+            if self.managed and load_config().json_path.resolve() != Path(self.json_path).resolve():
+                raise OSError("历史路径已切换，等待重载")
             state = _ensure_json(self.json_path, self.device_id)
 
             # 日期翻转检测：若存储的 today != 实际今天，先 flush 昨天的计数
@@ -685,16 +690,13 @@ class DataProcessor:
                 _add_to_historical(state, day, cnt)
 
     def _write_state(self, state: dict, date_changed: bool = False) -> None:
-        """读-改-写，整体上排他锁包住，避免和其他设备同时写时丢数据。"""
-        with safe_file(self.json_path, "r+") as f:
-            try:
-                on_disk = json.load(f)
-            except json.JSONDecodeError:
-                on_disk = {}
-            merged = self._merge_states(on_disk, state, owner=self.device_id, date_changed=date_changed)
-            f.seek(0)
-            json.dump(merged, f, indent=2, ensure_ascii=False)
-            f.truncate()
+        """读-改-写并原子替换，避免和其他进程或路径切换竞态。"""
+        try:
+            on_disk = json.loads(Path(self.json_path).read_text(encoding="utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError):
+            on_disk = {}
+        merged = self._merge_states(on_disk, state, owner=self.device_id, date_changed=date_changed)
+        _atomic_json(Path(self.json_path), merged)
 
     @staticmethod
     def _merge_states(on_disk: dict, ours: dict, owner: str, date_changed: bool = False) -> dict:
@@ -735,6 +737,9 @@ class DataProcessor:
     # -------- 清空 CSV --------
     def clear_csv(self) -> bool:
         try:
+            with _history_lock(self.json_path):
+                if self.managed and load_config().json_path.resolve() != Path(self.json_path).resolve():
+                    raise OSError("历史路径已切换，等待重载")
             with safe_file(self.csv_path, "w") as f:
                 f.write("timestamp,chinese_count,text\n")
             with safe_file(self.json_path, "r+") as f:

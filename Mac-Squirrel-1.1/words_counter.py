@@ -44,7 +44,7 @@ JSON_FILE = str(config.json_path)
 SIGNAL_FILE = str(app_support_dir() / ".show_gui_signal")
 DEVICE_ID = config.device_id
 
-processor = DataProcessor(CSV_FILE, JSON_FILE, DEVICE_ID)
+processor = DataProcessor(CSV_FILE, JSON_FILE, DEVICE_ID, managed=True)
 
 
 # ========== 防抖动 debounce ==========
@@ -1238,29 +1238,14 @@ class SettingsWindow(tk.Toplevel):
             return
 
         new_json = self.var_json.get().strip()
-        old_json_path = self._cfg.json_path
-
-        # 如果修改了 JSON 路径，把现有数据移动到新位置（移动 = 旧路径不再保留）
-        if new_json:
-            new_json_path = Path(new_json).expanduser()
-            if str(new_json_path) != str(old_json_path):
-                try:
-                    new_json_path.parent.mkdir(parents=True, exist_ok=True)
-                    if old_json_path.exists():
-                        import shutil
-                        if new_json_path.exists():
-                            # 新位置已有文件：不覆盖，仅删除旧文件（用新位置的数据）
-                            old_json_path.unlink()
-                        else:
-                            # 移动旧文件到新位置（旧路径清空）
-                            shutil.move(str(old_json_path), str(new_json_path))
-                except Exception as e:
-                    if not messagebox.askyesno(
-                        "迁移失败",
-                        f"无法把现有数据移动到新位置：\n{e}\n\n继续保存配置吗？",
-                        parent=self,
-                    ):
-                        return
+        target = Path(new_json or self._default_json).expanduser().resolve()
+        use_existing = target != self._cfg.json_path.resolve() and target.exists()
+        if use_existing and not messagebox.askyesno(
+            "切换历史记录",
+            f"目标文件已存在：{target}\n将使用该文件中的历史记录，原记录保留在原处。继续吗？",
+            parent=self,
+        ):
+            return
 
         # 写配置（记录旧 device_id，用于保存后重命名 JSON 节点）
         old_device_id = self._cfg.device_id
@@ -1274,7 +1259,7 @@ class SettingsWindow(tk.Toplevel):
                 "clear_interval_days": interval_days,
                 "enable_log": bool(self.var_enable_log.get()),
                 "enable_plaintext": bool(self.var_plaintext.get()),
-            })
+            }, use_existing=use_existing)
         except Exception as e:
             messagebox.showerror("错误", f"保存失败: {e}", parent=self)
             return
@@ -1282,7 +1267,7 @@ class SettingsWindow(tk.Toplevel):
         # 设备名变更：把 JSON 里的旧节点重命名，并热更新 processor
         new_device_id = load_config().device_id
         if old_device_id != new_device_id:
-            rename_device(str(processor.json_path), old_device_id, new_device_id)
+            rename_device(str(target), old_device_id, new_device_id)
             processor.device_id = new_device_id
 
         # 同步明文开关到 Lua 文件
