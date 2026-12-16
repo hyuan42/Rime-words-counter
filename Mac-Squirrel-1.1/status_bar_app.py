@@ -124,6 +124,9 @@ def run_settings_mode():
 #  状态栏模式（默认入口，rumps 占用主线程）
 # ============================================================
 import rumps  # 延迟到这里 import，避免 GUI 模式无谓加载  # noqa: E402
+from AppKit import NSFontWeightRegular, NSImage, NSImageSymbolConfiguration, NSMenuItem  # noqa: E402
+from PyObjCTools import AppHelper  # noqa: E402
+from status_bar_heatmap import HeatmapMenuView, StatusMenuDelegate, build_snapshot  # noqa: E402
 from watchdog.events import FileSystemEventHandler, PatternMatchingEventHandler  # noqa: E402
 from watchdog.observers import Observer  # noqa: E402
 
@@ -194,15 +197,36 @@ class ConfigHandler(FileSystemEventHandler):
 class StatusBarApp(rumps.App):
     def __init__(self):
         super().__init__("📊 加载中...", quit_button=None)  # 禁用 rumps 默认的 Quit
-        self.menu = [
-            "打开详细数据",
-            "配置文件夹与日志",
-            "手动清除CSV",
-            "设置…",
-            None,
-            "GitHub",
-            "退出",
+        commands = [
+            ("打开详细数据", "chart.bar.xaxis"),
+            ("配置文件夹与日志", "folder"),
+            ("手动清除CSV", "trash"),
+            ("设置…", "gearshape"),
+            (None, None),
+            ("GitHub", "arrow.up.right.square"),
+            ("退出", "power"),
         ]
+        self.menu = [title for title, _ in commands]
+        # rumps 在 run() 时按标题绑定回调，直接复用这里已装配好的 NSMenu。
+        menu = self._menu._menu
+        style = NSImageSymbolConfiguration.configurationWithPointSize_weight_(13, NSFontWeightRegular)
+        for title, symbol in commands:
+            if symbol:
+                image = NSImage.imageWithSystemSymbolName_accessibilityDescription_(symbol, title)
+                if image is not None:
+                    menu.itemWithTitle_(title).setImage_(image.imageWithSymbolConfiguration_(style))
+
+        # 自绘菜单项没有 action，默认的自动校验会禁用它。NSMenu 对 delegate 为弱引用。
+        menu.setAutoenablesItems_(False)
+        self._heatmap_view = HeatmapMenuView.alloc().init()
+        self._heatmap_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("", None, "")
+        self._heatmap_item.setView_(self._heatmap_view)
+        menu.insertItem_atIndex_(self._heatmap_item, 0)
+        menu.insertItem_atIndex_(NSMenuItem.separatorItem(), 1)
+        self._menu_delegate = StatusMenuDelegate.alloc().initWithView_refresh_(
+            self._heatmap_view, self.update_title
+        )
+        menu.setDelegate_(self._menu_delegate)
         self._gui_proc: subprocess.Popen | None = None
         self._settings_proc: subprocess.Popen | None = None
         self._poller_running = True
@@ -452,18 +476,23 @@ class StatusBarApp(rumps.App):
         print(f"[scheduler] CSV 定时清理已启动，每隔 {cfg.clear_interval_days} 天的 "
               f"{cfg.clear_hour:02d}:{cfg.clear_minute:02d} 执行")
 
-    # -------- 标题 --------
-    def update_title(self):
-        for _ in range(3):
-            try:
-                agg = processor.aggregate()
-                today = agg["daily"].get(datetime.now().strftime("%Y-%m-%d"), 0)
-                self.title = f"📝 {today:,}"
-                return
-            except Exception as e:
-                print(f"读取失败: {e}")
-                time.sleep(0.1)
-        self.title = "❌ 数据异常"
+    # -------- 标题与菜单使用同一份聚合快照 --------
+    def update_title(self, retries=2):
+        # 启动时事件循环尚未运行，主线程直接更新。后台回调在主线程读取最新的 processor。
+        if threading.current_thread() is not threading.main_thread():
+            AppHelper.callAfter(self.update_title)
+            return
+        try:
+            snapshot = build_snapshot(processor.aggregate()["daily"])
+        except Exception as e:
+            print(f"读取失败: {e}")
+            if retries:
+                AppHelper.callLater(0.1, self.update_title, retries - 1)
+            else:
+                self.title = "❌ 数据异常"
+            return
+        self.title = f"📝 {snapshot.today_count:,}"
+        self._heatmap_view.set_snapshot(snapshot)
 
 
 # ============================================================
