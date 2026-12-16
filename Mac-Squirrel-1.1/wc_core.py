@@ -19,6 +19,7 @@ import socket
 import sys
 import threading
 import time
+import zlib
 from collections import defaultdict
 from contextlib import contextmanager
 from datetime import datetime
@@ -564,13 +565,27 @@ def _ensure_json(json_path: str, device_id: str) -> dict:
     return _migrate(raw, device_id)
 
 
-def _csv_signature(csv_path: str) -> str:
-    """返回 CSV "身份" 字符串，用于检测清空/重建。"""
-    try:
-        st = os.stat(csv_path)
-        return f"{getattr(st, 'st_ino', 0)}-{int(st.st_ctime)}-{st.st_size}"
-    except OSError:
-        return ""
+def _same_csv(saved: str, stat: os.stat_result, identity: str) -> bool:
+    if not saved or saved == identity:
+        return True
+    # 旧版记录为 inode-ctime-size，追加时后两项都会改变。
+    inode, sep, _ = saved.partition("-")
+    return bool(sep and inode == str(stat.st_ino))
+
+
+def _checkpoint(src, offset: int) -> int:
+    """用已读末尾的校验值识别原地重写，历史文件中不保存输入内容。"""
+    start = max(0, offset - 256)
+    src.seek(start)
+    return zlib.crc32(src.read(offset - start))
+
+
+def _complete_lines(src):
+    # Lua 缓冲刷出时可能只写入半个 UTF-8 字符，完整换行后再解码。
+    for line in iter(src.readline, b""):
+        if not line.endswith(b"\n"):
+            return
+        yield line.decode("utf-8")
 
 
 # ============ 数据处理 ============
@@ -581,8 +596,8 @@ class DataProcessor:
     _process_lock = threading.Lock()  # 序列化 process_data，避免重入
 
     def __init__(self, csv_path: str, json_path: str, device_id: str):
-        self.csv_path = csv_path
-        self.json_path = json_path
+        self.csv_path = os.fspath(csv_path)
+        self.json_path = os.fspath(json_path)
         self.device_id = device_id
 
     # -------- 数据读取 --------
@@ -612,67 +627,59 @@ class DataProcessor:
 
             node = state["devices"].setdefault(self.device_id, _empty_device_node())
 
-            new_signature = _csv_signature(self.csv_path)
-            stored_signature = node.get("csv_inode", "")
-            signature_changed = bool(new_signature) and new_signature != stored_signature
-
-            if signature_changed:
-                try:
-                    if os.path.getsize(self.csv_path) < node.get("csv_offset", 0):
-                        node["csv_offset"] = 0
-                except OSError:
-                    pass
-                node["csv_inode"] = new_signature
-
-            new_entries = self._read_new_rows(node)
-            if new_entries:
-                self._apply_entries(state, node, new_entries)
-            if new_entries or signature_changed or date_changed:
+            changed, has_entries = self._consume(Path(self.csv_path), state, node)
+            if changed or date_changed:
                 self._write_state(state, date_changed=date_changed)
             agg = _aggregate(state)
-            if new_entries:
+            if has_entries:
                 bus.emit(agg)
             return agg
 
-    def _read_new_rows(self, node: dict) -> list[tuple[datetime, int]]:
-        """从 node['csv_offset'] 开始读，返回 (timestamp, count) 列表，并更新 offset。"""
-        if not os.path.exists(self.csv_path):
-            return []
-
-        entries: list[tuple[datetime, int]] = []
-        # 用二进制定位 + 文本解析，规避换行符差异
-        with safe_file(self.csv_path, "r") as f:
+    def _consume(self, path: Path, state: dict, node: dict) -> tuple[bool, bool]:
+        try:
+            src = path.open("rb")
+        except FileNotFoundError:
+            return False, False
+        with src:
+            # 身份、大小和内容必须来自同一打开的文件，避免路径被中途替换。
+            stat = os.fstat(src.fileno())
+            birth = getattr(stat, "st_birthtime_ns", 0)
+            identity = f"{stat.st_dev}:{stat.st_ino}:{birth}"
+            saved = node.get("csv_inode", "")
             offset = int(node.get("csv_offset", 0))
-            # 如果还没读过文件，跳过 header 行
-            if offset == 0:
-                header = f.readline()
-                if not header:
-                    node["csv_offset"] = f.tell()
-                    return []
-                if header.strip().split(",")[:2] != ["timestamp", "chinese_count"]:
-                    # header 不对，按 0 重置（兼容老格式 "timestamp","chinese_count"）
-                    if header.strip().replace('"', "").split(",")[:2] != ["timestamp", "chinese_count"]:
-                        return []
-                offset = f.tell()
-            else:
-                f.seek(offset)
-
-            for line in f:
-                line = line.rstrip("\r\n")
-                if not line:
-                    continue
-                # 兼容两种格式：带引号的旧版 和 不带引号的新版
-                parts = next(csv.reader([line]))
-                if len(parts) < 2:
-                    continue
-                try:
-                    ts = datetime.fromisoformat(parts[0])
-                    cnt = int(parts[1])
-                except (ValueError, TypeError):
-                    continue
-                entries.append((ts, cnt))
-            node["csv_offset"] = f.tell()
-        return entries
+            checkpoint = node.get("csv_checkpoint")
+            if (not _same_csv(saved, stat, identity) or offset > stat.st_size
+                    or (offset and checkpoint is not None and _checkpoint(src, offset) != checkpoint)):
+                offset = 0
+            src.seek(offset)
+            entries = []
+            reader = csv.reader(_complete_lines(src), strict=True)
+            try:
+                for row in reader:
+                    if offset == 0 and row[:2] != ["timestamp", "chinese_count"]:
+                        raise ValueError("CSV 表头无效，保留原始记录")
+                    header = offset == 0
+                    offset = src.tell()
+                    if header or len(row) < 2:
+                        continue
+                    try:
+                        entries.append((datetime.fromisoformat(row[0]), int(row[1])))
+                    except ValueError:
+                        continue
+            except csv.Error:
+                # 带换行的明文字段可能还未写完，保留上一条完整记录的偏移。
+                if src.tell() < stat.st_size:
+                    raise
+            cursor = {
+                "csv_inode": identity,
+                "csv_offset": offset,
+                "csv_checkpoint": _checkpoint(src, offset),
+            }
+        changed = any(node.get(key) != value for key, value in cursor.items())
+        node.update(cursor)
+        if entries:
+            self._apply_entries(state, node, entries)
+        return changed or bool(entries), bool(entries)
 
     def _apply_entries(self, state: dict, node: dict, entries: list[tuple[datetime, int]]) -> None:
         """今天的字 → today_count；过去日期的字（app 跨夜未开）→ 历史。"""
@@ -743,7 +750,8 @@ class DataProcessor:
                     state = _migrate(state, self.device_id)
                 node = state["devices"].setdefault(self.device_id, _empty_device_node())
                 node["csv_offset"] = 0
-                node["csv_inode"] = _csv_signature(self.csv_path)
+                node["csv_inode"] = ""
+                node.pop("csv_checkpoint", None)
                 # today_count 保留：CSV 清空不等于撤销今天已统计的字数
                 f.seek(0)
                 json.dump(state, f, indent=2, ensure_ascii=False)
