@@ -78,7 +78,7 @@ def run_gui_mode():
     """子进程模式：拉起 Tk 主窗口（详细数据）。Tk 占用主线程，符合 macOS 要求。"""
     setup_logger("gui")
     from words_counter import Application
-    app = Application()
+    app = Application(read_only=True)
     # 子进程模式下点叉直接退出（不再 withdraw 隐藏）
     app.protocol("WM_DELETE_WINDOW", app.full_exit)
     app.deiconify()
@@ -378,7 +378,6 @@ class StatusBarApp(rumps.App):
     @rumps.clicked("手动清除CSV")
     def clear_csv_manual(self, _):
         try:
-            processor.process_data()
             ok = processor.clear_csv()
             self.update_title()
             if ok:
@@ -438,8 +437,8 @@ class StatusBarApp(rumps.App):
 
         def clear_csv_daily():
             try:
-                processor.process_data()  # 先处理积压数据
-                processor.clear_csv()
+                if not processor.clear_csv():
+                    raise OSError("CSV 清理未完成")
                 print(f"[scheduler] CSV 已清空 @ {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
             except Exception as e:
                 print(f"[scheduler] 清空失败: {e}")

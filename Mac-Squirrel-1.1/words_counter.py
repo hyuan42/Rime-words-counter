@@ -1305,7 +1305,7 @@ class SettingsWindow(tk.Toplevel):
 
 # ========== 主界面 ==========
 class Application(tk.Tk):
-    def __init__(self):
+    def __init__(self, read_only: bool = False):
         super().__init__()
         self.title("字数统计")
         self.configure(bg=Theme.BG)
@@ -1322,16 +1322,16 @@ class Application(tk.Tk):
 
         self._build_ui()
 
-        # 启动前先把积压的 CSV 处理一次
-        processor.process_data()
-        self._refresh_display()
-
-        # 订阅数据更新（来自 wc_core 的 bus）
-        bus.subscribe(self._on_data_update)
-
         self._start_signal_checker()
-        self._start_file_monitor()
-        self._start_scheduler()
+        if read_only:
+            # 由菜单栏启动时只查看统计，避免同时启动第二组写入和清理任务。
+            self._poll_display()
+        else:
+            processor.process_data()
+            self._refresh_display()
+            bus.subscribe(self._on_data_update)
+            self._start_file_monitor()
+            self._start_scheduler()
         self._bind_exit()
 
     # -------- UI --------
@@ -1448,6 +1448,10 @@ class Application(tk.Tk):
         frame._set_bg = set_bg
         frame._set_text = lambda t: label.config(text=t)
         return frame
+
+    def _poll_display(self):
+        self._refresh_display()
+        self.after(1500, self._poll_display)
 
     def _refresh_display(self):
         try:
@@ -1571,8 +1575,8 @@ class Application(tk.Tk):
 
         def clear_csv_daily():
             try:
-                processor.process_data()
-                processor.clear_csv()
+                if not processor.clear_csv():
+                    raise OSError("CSV 清理未完成")
                 print(f"[{datetime.now()}] CSV 已清空")
             except Exception as e:
                 print(f"[scheduler] 清空失败: {e}")
@@ -1612,7 +1616,6 @@ class Application(tk.Tk):
     # -------- 外部可调用 --------
     @staticmethod
     def clear_csv() -> bool:
-        processor.process_data()
         return processor.clear_csv()
 
 

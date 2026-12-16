@@ -84,89 +84,47 @@ local function csv_escape(s)
     return s
 end
 
--- ============ 写入器：常驻句柄 + 失败缓冲 ============
+-- 每次上屏重新打开路径，避免轮换后仍写入旧文件。
 local Writer = {}
 Writer.__index = Writer
 
 function Writer.new(path, plaintext)
-    local self = setmetatable({}, Writer)
-    self.path = path
-    self.plaintext = plaintext
-    self.handle = nil
-    self.buffer = {}
-    self:ensure_header()
-    self:open()
-    return self
-end
-
-function Writer:ensure_header()
-    local f = io.open(self.path, "r")
-    if f then
-        f:close()
-        return
-    end
-    ensure_dir(self.path)  -- 目录不存在时自动创建
-    f = io.open(self.path, "w")
-    if f then
-        f:write("timestamp,chinese_count,text\n")
-        f:close()
-    end
-end
-
-function Writer:open()
-    if self.handle then return true end
-    local f, err = io.open(self.path, "a")
-    if not f then
-        if log and log.error then log.error("无法打开 CSV: " .. tostring(err)) end
-        return false
-    end
-    f:setvbuf("line")
-    self.handle = f
-    return true
-end
-
-function Writer:close()
-    if self.handle then
-        self.handle:close()
-        self.handle = nil
-    end
+    ensure_dir(path)
+    return setmetatable({path = path, plaintext = plaintext, buffer = {}}, Writer)
 end
 
 function Writer:flush_buffer()
-    if #self.buffer == 0 or not self.handle then return end
-    for i = 1, #self.buffer do
-        local ok = pcall(function() self.handle:write(self.buffer[i]) end)
-        if not ok then return end
+    if #self.buffer == 0 then return end
+    -- 先标记写入，再打开 CSV。Python 轮换后等本次写入结束再结算旧文件。
+    local marker = self.path .. ".writing"
+    local guard = io.open(marker, "w")
+    if not guard then return end
+    guard:close()
+    local f, err = io.open(self.path, "a+")
+    if f then
+        local data = table.concat(self.buffer)
+        if f:seek("end") == 0 then
+            data = "timestamp,chinese_count,text\n" .. data
+        end
+        local written, reason = f:write(data)
+        local closed, close_error = f:close()
+        if written and closed then
+            self.buffer = {}
+        else
+            err = reason or close_error
+        end
     end
-    self.buffer = {}
+    os.remove(marker)
+    if err and log then log.error("CSV 写入失败: " .. tostring(err)) end
 end
 
 function Writer:append(line)
-    -- 若文件被删除，关闭旧句柄并重新创建（含表头）
-    local check = io.open(self.path, "r")
-    if check then
-        check:close()
-    else
-        self:close()
-        self:ensure_header()
-    end
-    if not self.handle and not self:open() then
-        self.buffer[#self.buffer + 1] = line
-        return
-    end
+    self.buffer[#self.buffer + 1] = line
     self:flush_buffer()
-    local ok, err = pcall(function() self.handle:write(line) end)
-    if not ok then
-        if log and log.error then log.error("CSV 写入失败，缓存到内存: " .. tostring(err)) end
-        self:close()
-        self.buffer[#self.buffer + 1] = line
-    end
 end
 
 -- ============ 主逻辑 ============
-local writer
-
-local function on_commit(context)
+local function on_commit(context, writer)
     local text = context:get_commit_text()
     if not text or text == "" then return end
     local n = count_cjk(text)
@@ -179,12 +137,20 @@ local function on_commit(context)
 end
 
 function M.init(env)
-    writer = Writer.new(default_csv_path(), ENABLE_PLAINTEXT)
-    env.engine.context.commit_notifier:connect(on_commit)
+    local writer = Writer.new(default_csv_path(), ENABLE_PLAINTEXT)
+    env.writer = writer
+    env.connection = env.engine.context.commit_notifier:connect(function(context)
+        on_commit(context, writer)
+    end)
+end
+
+function M.func(key, env)
+    return 2  -- kNoop：只监听上屏，按键交给后续处理器
 end
 
 function M.fini(env)
-    if writer then writer:close() end
+    if env.connection then env.connection:disconnect() end
+    if env.writer then env.writer:flush_buffer() end
 end
 
 return M
