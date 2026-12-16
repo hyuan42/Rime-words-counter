@@ -16,15 +16,21 @@ local ENABLE_PLAINTEXT = false  -- true = 第三列记录上屏原文
 
 local M = {}
 
--- ============ CJK 区段（按 Unicode 14.0） ============
+-- Unicode 17.0 PropList.txt 中的统一汉字，另含兼容汉字与中文数字〇。
 local CJK_RANGES = {
-    {0x3400,  0x4DBF },   -- CJK Unified Ideographs Extension A
-    {0x4E00,  0x9FFF },   -- CJK Unified Ideographs
-    {0xF900,  0xFAFF },   -- CJK Compatibility Ideographs
-    {0x20000, 0x2A6DF},   -- CJK Extension B
-    {0x2A700, 0x2EBEF},   -- CJK Extension C / D / E / F
-    {0x2F800, 0x2FA1F},   -- CJK Compatibility Supplement
-    {0x30000, 0x323AF},   -- CJK Extension G / H
+    {0x4E00,  0x9FFF },
+    {0x3007,  0x3007 },  -- 〇
+    {0x3400,  0x4DBF },  -- 扩展 A
+    {0xF900,  0xFA6D },
+    {0xFA70,  0xFAD9 },
+    {0x20000, 0x2A6DF},  -- 扩展 B
+    {0x2A700, 0x2B81D},  -- 扩展 C、D
+    {0x2B820, 0x2CEAD},  -- 扩展 E
+    {0x2CEB0, 0x2EBE0},  -- 扩展 F
+    {0x2EBF0, 0x2EE5D},  -- 扩展 I
+    {0x2F800, 0x2FA1D},
+    {0x30000, 0x3134A},  -- 扩展 G
+    {0x31350, 0x33479},  -- 扩展 H、J
 }
 
 local function is_cjk(c)
