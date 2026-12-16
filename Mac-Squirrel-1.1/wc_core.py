@@ -17,6 +17,7 @@ import json
 import os
 import socket
 import sys
+import tempfile
 import threading
 import time
 from collections import defaultdict
@@ -444,10 +445,7 @@ def _add_to_historical(state: dict, day_str: str, cnt: int) -> None:
 
 
 def _flush_day(state: dict, day_str: str, device_id: str) -> None:
-    """把当前设备当天的 today_count 汇合进历史，然后清零。
-
-    每个设备只负责自己的跨天结算，避免跨设备竞争和重复计数。
-    """
+    """把指定设备当天的 today_count 汇合进历史，然后清零。"""
     node = state.get("devices", {}).get(device_id)
     if node is None:
         return
@@ -522,46 +520,36 @@ def _aggregate(state: dict) -> dict:
     return {"daily": daily, "monthly": monthly, "yearly": yearly, "total": total}
 
 
+def _atomic_json(path: Path, data: dict) -> None:
+    """先写完同目录临时文件，再一次性发布，避免读到半份历史。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            json.dump(data, out, indent=2, ensure_ascii=False)
+            out.write("\n")
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+@contextmanager
+def _history_lock(json_path: str):
+    # 历史文件会被原子替换，锁必须位于独立、稳定的文件上。
+    path = Path(json_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with safe_file(str(path) + ".lock", "a"):
+        yield
+
+
 def _ensure_json(json_path: str, device_id: str) -> dict:
-    """打开（或创建）JSON 文件，返回升级到 v3 的 state。
-
-    特殊处理：如果 json_path 不存在，但 config.json 指向了别的路径（热重载场景），
-    则不在旧路径创建文件，返回空状态让 processor 优雅退化。
-    """
-    from datetime import date as _date
-
-    if not os.path.exists(json_path) or os.path.getsize(json_path) == 0:
-        # 检查 config.json 是否指向了别的路径（设置刚改过、热重载中）
-        try:
-            cfg = load_config()
-            config_json_path = str(cfg.json_path)
-            if config_json_path != json_path and os.path.exists(config_json_path):
-                # config 已指向新路径且新路径存在 → 旧 processor 应该退役，不要在旧路径创建
-                print(f"[wc_core] JSON 路径已变更到 {config_json_path}，旧路径 {json_path} 不再创建")
-                return {
-                    "schema": SCHEMA_VERSION,
-                    "today": _date.today().isoformat(),
-                    "daily": {}, "monthly": {}, "yearly": {}, "total": 0,
-                    "devices": {device_id: _empty_device_node()},
-                }
-        except Exception:
-            pass  # config 读取失败，继续正常创建
-
-        # 正常首次运行或 config 未变 → 创建 JSON
-        os.makedirs(os.path.dirname(json_path) or ".", exist_ok=True)
-        state = {
-            "schema": SCHEMA_VERSION,
-            "today": _date.today().isoformat(),
-            "daily": {}, "monthly": {}, "yearly": {}, "total": 0,
-            "devices": {device_id: _empty_device_node()},
-        }
-        with safe_file(json_path, "w") as f:
-            json.dump(state, f, indent=2, ensure_ascii=False)
-        return state
-
-    with safe_file(json_path, "r") as f:
-        raw = json.load(f)
-    return _migrate(raw, device_id)
+    try:
+        with open(json_path, encoding="utf-8") as src:
+            return _migrate(json.load(src), device_id)
+    except FileNotFoundError:
+        return _migrate({}, device_id)
 
 
 def _csv_signature(csv_path: str) -> str:
@@ -577,12 +565,9 @@ def _csv_signature(csv_path: str) -> str:
 class DataProcessor:
     """读取 CSV、累加到 JSON 的核心逻辑。线程安全。"""
 
-    _instance_lock = threading.Lock()
-    _process_lock = threading.Lock()  # 序列化 process_data，避免重入
-
     def __init__(self, csv_path: str, json_path: str, device_id: str):
-        self.csv_path = csv_path
-        self.json_path = json_path
+        self.csv_path = os.fspath(csv_path)
+        self.json_path = os.fspath(json_path)
         self.device_id = device_id
 
     # -------- 数据读取 --------
@@ -595,53 +580,75 @@ class DataProcessor:
 
     # -------- 增量处理 --------
     def process_data(self) -> dict:
-        """读取 CSV 增量，检测日期翻转，写回 JSON，返回最新聚合视图。"""
-        from datetime import date as _date
-        with self._process_lock:
-            state = _ensure_json(self.json_path, self.device_id)
+        return self._process(clear=False)
 
-            # 日期翻转检测：若存储的 today != 实际今天，先 flush 昨天的计数
-            stored_today = state.get("today", "")
-            actual_today = _date.today().isoformat()
-            date_changed = bool(stored_today) and stored_today != actual_today
-            if date_changed:
-                _flush_day(state, stored_today, self.device_id)
-                state["today"] = actual_today
-            elif not stored_today:
-                state["today"] = actual_today
+    def _process(self, clear: bool) -> dict:
+        from datetime import date
+        csv_file = Path(self.csv_path)
+        pending = Path(self.csv_path + ".pending")
+        with _history_lock(self.json_path):
+            state = self.read_state()
+            day = date.today().isoformat()
+            changed = state.get("today") != day
+            if changed:
+                for device in state["devices"]:
+                    _flush_day(state, state["today"], device)
+                state["today"] = day
 
-            node = state["devices"].setdefault(self.device_id, _empty_device_node())
-
-            new_signature = _csv_signature(self.csv_path)
-            stored_signature = node.get("csv_inode", "")
-            signature_changed = bool(new_signature) and new_signature != stored_signature
-
-            if signature_changed:
-                try:
-                    if os.path.getsize(self.csv_path) < node.get("csv_offset", 0):
-                        node["csv_offset"] = 0
-                except OSError:
-                    pass
-                node["csv_inode"] = new_signature
-
-            new_entries = self._read_new_rows(node)
-            if new_entries:
-                self._apply_entries(state, node, new_entries)
-            if new_entries or signature_changed or date_changed:
-                self._write_state(state, date_changed=date_changed)
+            node = state["devices"][self.device_id]
+            if clear and csv_file.exists() and not pending.exists() and not node.get("rotated"):
+                # 新上屏写入新文件，轮换之前打开的写入器仍可完成最后一行。
+                csv_file.rename(pending)
+            if pending.exists():
+                if Path(self.csv_path + ".writing").exists():
+                    raise OSError("等待输入法完成 CSV 写入，下一轮继续结算")
+                self._consume(pending, state, node)
+                if node["csv_offset"] != pending.stat().st_size:
+                    raise ValueError("CSV 尾部尚未完整，保留待结算文件")
+                # 持久化旧文件的读取位置后才能删除。异常退出时可从该位置重试。
+                node["rotated"] = True
+                _atomic_json(Path(self.json_path), state)
+                pending.unlink()
+            if node.pop("rotated", False):
+                node["csv_offset"] = 0
+                node["csv_inode"] = ""
+                changed = True
+            if clear and not csv_file.exists():
+                csv_file.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(dir=csv_file.parent) as header:
+                    header.write(b"timestamp,chinese_count,text\n")
+                    header.flush()
+                    try:
+                        os.link(header.name, csv_file)
+                    except FileExistsError:
+                        pass  # Lua 已创建新文件
+            changed = self._consume(csv_file, state, node) or changed
+            if changed or not os.path.exists(self.json_path):
+                _atomic_json(Path(self.json_path), state)
             agg = _aggregate(state)
-            if new_entries:
-                bus.emit(agg)
-            return agg
+        if changed or clear:
+            bus.emit(agg)
+        return agg
 
-    def _read_new_rows(self, node: dict) -> list[tuple[datetime, int]]:
+    def _consume(self, path: Path, state: dict, node: dict) -> bool:
+        signature = _csv_signature(str(path))
+        if not signature:
+            return False
+        changed = signature != node["csv_inode"]
+        if changed:
+            if path.stat().st_size < node["csv_offset"]:
+                node["csv_offset"] = 0
+            node["csv_inode"] = signature
+        entries = self._read_new_rows(node, path)
+        self._apply_entries(state, node, entries)
+        return changed or bool(entries)
+
+    def _read_new_rows(self, node: dict, path: Path) -> list[tuple[datetime, int]]:
         """从 node['csv_offset'] 开始读，返回 (timestamp, count) 列表，并更新 offset。"""
-        if not os.path.exists(self.csv_path):
-            return []
 
         entries: list[tuple[datetime, int]] = []
         # 用二进制定位 + 文本解析，规避换行符差异
-        with safe_file(self.csv_path, "r") as f:
+        with safe_file(str(path), "r") as f:
             offset = int(node.get("csv_offset", 0))
             # 如果还没读过文件，跳过 header 行
             if offset == 0:
@@ -684,73 +691,11 @@ class DataProcessor:
             else:
                 _add_to_historical(state, day, cnt)
 
-    def _write_state(self, state: dict, date_changed: bool = False) -> None:
-        """读-改-写，整体上排他锁包住，避免和其他设备同时写时丢数据。"""
-        with safe_file(self.json_path, "r+") as f:
-            try:
-                on_disk = json.load(f)
-            except json.JSONDecodeError:
-                on_disk = {}
-            merged = self._merge_states(on_disk, state, owner=self.device_id, date_changed=date_changed)
-            f.seek(0)
-            json.dump(merged, f, indent=2, ensure_ascii=False)
-            f.truncate()
-
-    @staticmethod
-    def _merge_states(on_disk: dict, ours: dict, owner: str, date_changed: bool = False) -> dict:
-        """v3 合并：历史数据取 max（CRDT 安全），自己设备节点用内存版，其他设备节点用磁盘版。"""
-        if on_disk.get("schema") != SCHEMA_VERSION:
-            on_disk = _migrate(on_disk, owner)
-        result = {
-            "schema": SCHEMA_VERSION,
-            "today": ours.get("today", on_disk.get("today", "")),
-            "daily": dict(on_disk.get("daily", {})),
-            "monthly": dict(on_disk.get("monthly", {})),
-            "yearly": dict(on_disk.get("yearly", {})),
-            "total": int(on_disk.get("total", 0)),
-            "devices": dict(on_disk.get("devices", {})),
-        }
-        # 历史数据：ours 已经在 on_disk 基础上累加，直接用 max 安全合并
-        for key in ("daily", "monthly", "yearly"):
-            for k, v in ours.get(key, {}).items():
-                result[key][k] = max(result[key].get(k, 0), int(v))
-        result["total"] = max(result["total"], int(ours.get("total", 0)))
-        # 跨天且磁盘还是旧日期：顺手把其他设备的 today_count 也结算进历史并清零
-        if date_changed and on_disk.get("today") != ours.get("today"):
-            disk_today = on_disk.get("today", "")
-            if disk_today:
-                for dev_id, dev_node in result["devices"].items():
-                    if dev_id == owner:
-                        continue
-                    cnt = int(dev_node.get("today_count", 0))
-                    if cnt > 0:
-                        _add_to_historical(result, disk_today, cnt)
-                        dev_node["today_count"] = 0
-        # 自己的设备节点用内存版本
-        my_node = ours.get("devices", {}).get(owner)
-        if my_node is not None:
-            result["devices"][owner] = my_node
-        return result
-
-    # -------- 清空 CSV --------
     def clear_csv(self) -> bool:
         try:
-            with safe_file(self.csv_path, "w") as f:
-                f.write("timestamp,chinese_count,text\n")
-            with safe_file(self.json_path, "r+") as f:
-                state = json.load(f)
-                if state.get("schema") != SCHEMA_VERSION:
-                    state = _migrate(state, self.device_id)
-                node = state["devices"].setdefault(self.device_id, _empty_device_node())
-                node["csv_offset"] = 0
-                node["csv_inode"] = _csv_signature(self.csv_path)
-                # today_count 保留：CSV 清空不等于撤销今天已统计的字数
-                f.seek(0)
-                json.dump(state, f, indent=2, ensure_ascii=False)
-                f.truncate()
-            bus.emit(_aggregate(state))
+            self._process(clear=True)
             return True
-        except Exception as e:
+        except (OSError, ValueError, csv.Error, portalocker.LockException) as e:
             print(f"[wc_core] 清空 CSV 失败: {e}")
             return False
 
@@ -763,8 +708,8 @@ def rename_device(json_path: str, old_id: str, new_id: str) -> None:
     if old_id == new_id:
         return
     try:
-        with safe_file(json_path, "r+") as f:
-            state = json.load(f)
+        with _history_lock(json_path):
+            state = _ensure_json(json_path, old_id)
             devices = state.get("devices", {})
             if old_id not in devices:
                 return
@@ -773,9 +718,7 @@ def rename_device(json_path: str, old_id: str, new_id: str) -> None:
             else:
                 del devices[old_id]
             state["devices"] = devices
-            f.seek(0)
-            json.dump(state, f, indent=2, ensure_ascii=False)
-            f.truncate()
+            _atomic_json(Path(json_path), state)
     except Exception as e:
         print(f"[wc_core] 设备节点重命名失败: {e}")
 
