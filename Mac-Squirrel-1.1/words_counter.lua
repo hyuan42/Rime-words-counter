@@ -164,10 +164,7 @@ function Writer:append(line)
 end
 
 -- ============ 主逻辑 ============
-local writer
-
-local function on_commit(context)
-    local text = context:get_commit_text()
+local function record(text, writer)
     if not text or text == "" then return end
     local n = count_cjk(text)
     if n == 0 then return end
@@ -178,13 +175,51 @@ local function on_commit(context)
     end
 end
 
+-- 历史队列满后连续取相同的字，前后内容可能完全相同。
+-- 此时仅在以词定字的处理函数内接受这条记录，避免把 Esc 取消当作提交。
+local function selecting_character()
+    local selector = package.loaded.select_character
+    if type(selector) ~= "table" or not debug or not debug.getinfo then return false end
+    local depth = 2
+    while true do
+        local frame = debug.getinfo(depth, "f")
+        if not frame then return false end
+        if frame.func == selector.func then return true end
+        depth = depth + 1
+    end
+end
+
 function M.init(env)
-    writer = Writer.new(default_csv_path(), ENABLE_PLAINTEXT)
-    env.engine.context.commit_notifier:connect(on_commit)
+    local writer = Writer.new(default_csv_path(), ENABLE_PLAINTEXT)
+    env.writer = writer
+    local context = env.engine.context
+    local before
+    env.connection = context.commit_notifier:connect(function(ctx)
+        before = nil
+        record(ctx:get_commit_text(), writer)
+    end)
+
+    -- 以词定字直接提交后清空输入，只有 commit_history 的 raw 记录可见。
+    -- 普通选词已由上面的回调处理，取消输入时历史相同。
+    env.update = context.update_notifier:connect(function(ctx)
+        local history = ctx.commit_history
+        if ctx.input ~= "" then
+            before = before or history:repr()
+        elseif before then
+            local previous = before
+            before = nil
+            local last = history:back()
+            if last and last.type == "raw" and (previous ~= history:repr() or selecting_character()) then
+                record(last.text, writer)
+            end
+        end
+    end)
 end
 
 function M.fini(env)
-    if writer then writer:close() end
+    if env.update then env.update:disconnect() end
+    if env.connection then env.connection:disconnect() end
+    if env.writer then env.writer:close() end
 end
 
 return M
