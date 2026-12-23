@@ -54,6 +54,7 @@ OPTIONS = {
     # 必须把 wc_core 和 words_counter 也算进来，否则状态栏延迟 import 会找不到
     "includes": [
         "wc_core",
+        "status_bar_heatmap",
         "words_counter",
         "rumps",
         "portalocker",

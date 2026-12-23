@@ -6,7 +6,7 @@ Github仓库: https://github.com/hyuan42/Rime-words-counter
 
 脚本功能：
 1、多进程共享的数据核心层。负责读取 RIME 输入法写入的 CSV 上屏记录，
-2、将增量字数累加到本地 JSON 历史文件，支持多设备合并（CRDT 取 max）、
+2、将增量字数累加到本地 JSON 历史文件，支持多设备聚合与分时统计、
 3、日期翻转检测、定时自动清空 CSV，并通过事件总线向 GUI/状态栏推送更新。
 """
 
@@ -20,7 +20,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections import defaultdict
+import zlib
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -282,12 +282,25 @@ def _atomic_json(path: Path, data: dict, *, exclusive: bool = False) -> None:
         Path(name).unlink(missing_ok=True)
 
 
+_locked_history = threading.local()
+
+
 @contextmanager
 def _history_lock(json_path: str):
-    path = Path(json_path)
+    # 历史文件会被原子替换，锁必须位于独立、稳定的文件上。
+    path = Path(json_path).resolve()
+    # 保存配置时更名需要在同一线程内复用已持有的目标锁。
+    previous = getattr(_locked_history, "path", None)
+    if path == previous:
+        yield
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     with safe_file(str(path) + ".lock", "a"):
-        yield
+        _locked_history.path = path
+        try:
+            yield
+        finally:
+            _locked_history.path = previous
 
 
 def save_config(updates: dict, *, use_existing: bool = False) -> None:
@@ -297,8 +310,19 @@ def save_config(updates: dict, *, use_existing: bool = False) -> None:
     old = Config(raw)
     new = Config({**raw, **updates})
     source, target = old.json_path.resolve(), new.json_path.resolve()
+    rename = not use_existing and old.device_id != new.device_id
     if source == target:
-        _atomic_json(path, new._raw)
+        if not rename:
+            _atomic_json(path, new._raw)
+            return
+        # 热重载可在配置写入后立即启动新处理器。更名完成前，阻止它重读本机 CSV。
+        with _history_lock(str(target)):
+            _atomic_json(path, new._raw)
+            try:
+                rename_device(str(target), old.device_id, new.device_id)
+            except Exception:
+                _atomic_json(path, raw)
+                raise
         return
     if target in (path.resolve(), new.csv_path.resolve()):
         raise ValueError("历史文件须与配置文件和输入记录使用不同路径")
@@ -314,9 +338,14 @@ def save_config(updates: dict, *, use_existing: bool = False) -> None:
             if data.get("schema", 1) >= 2 and not isinstance(data.get("devices"), dict):
                 raise ValueError("目标文件缺少设备数据")
             _aggregate(_migrate(data, new.device_id))
+        elif use_existing:
+            raise FileNotFoundError(target)
         else:
             snapshot = _ensure_json(str(source), old.device_id)
-            _atomic_json(target, snapshot, exclusive=True)
+            if rename:
+                rename_device(str(target), old.device_id, new.device_id, snapshot=snapshot)
+            else:
+                _atomic_json(target, snapshot, exclusive=True)
         _atomic_json(path, new._raw)
 
 
@@ -467,42 +496,61 @@ bus = _CallbackBus()
 #   每天 00:00 自动把 today_count 汇合进历史，然后清零
 
 def _empty_device_node() -> dict:
-    return {"today_count": 0, "csv_offset": 0, "csv_inode": ""}
+    return {"today_count": 0, "today_hourly": {}, "csv_offset": 0, "csv_inode": ""}
 
 
-def _add_to_historical(state: dict, day_str: str, cnt: int) -> None:
+def _add_hour(hours: dict, hour: str, count: int) -> None:
+    value = int(hours.get(hour, 0)) + int(count)
+    if value > 0:
+        hours[hour] = value
+    else:
+        hours.pop(hour, None)
+
+
+def _merge_hours(hourly: dict, day: str, hours: dict) -> None:
+    if hours:
+        target = hourly.setdefault(day, {})
+        for hour, count in hours.items():
+            _add_hour(target, hour, count)
+
+
+def _add_to_historical(state: dict, day_str: str, cnt: int, hour_str: str | None = None) -> None:
     """把 cnt 字加进历史的 daily/monthly/yearly/total。"""
     state["daily"][day_str] = state["daily"].get(day_str, 0) + cnt
     state["monthly"][day_str[:7]] = state["monthly"].get(day_str[:7], 0) + cnt
     state["yearly"][day_str[:4]] = state["yearly"].get(day_str[:4], 0) + cnt
     state["total"] = state.get("total", 0) + cnt
+    if hour_str is not None and cnt:
+        _add_hour(state["hourly"].setdefault(day_str, {}), hour_str, cnt)
 
 
 def _flush_day(state: dict, day_str: str, device_id: str) -> None:
-    """把当前设备当天的 today_count 汇合进历史，然后清零。
-
-    每个设备只负责自己的跨天结算，避免跨设备竞争和重复计数。
-    """
+    """把指定设备当天的 today_count 汇合进历史，然后清零。"""
     node = state.get("devices", {}).get(device_id)
     if node is None:
         return
     cnt = int(node.get("today_count", 0))
     if cnt > 0:
         _add_to_historical(state, day_str, cnt)
+        _merge_hours(state["hourly"], day_str, node.get("today_hourly", {}))
         node["today_count"] = 0
+    node["today_hourly"] = {}
 
 
 def _migrate(raw: dict, device_id: str) -> dict:
     """把任意旧 schema 升级到 v3。"""
     from datetime import date as _date
     if raw.get("schema") == SCHEMA_VERSION:
+        raw.setdefault("hourly", {})
         raw.setdefault("devices", {}).setdefault(device_id, _empty_device_node())
+        for node in raw["devices"].values():
+            node.setdefault("today_hourly", {})
         return raw
 
     state: dict = {
         "schema": SCHEMA_VERSION,
         "today": _date.today().isoformat(),
-        "daily": {}, "monthly": {}, "yearly": {}, "total": 0,
+        "daily": {}, "monthly": {}, "yearly": {}, "total": 0, "hourly": {},
         "devices": {},
     }
 
@@ -517,7 +565,7 @@ def _migrate(raw: dict, device_id: str) -> dict:
                 state["yearly"][k] = state["yearly"].get(k, 0) + int(v)
             state["total"] += int(dev_node.get("total", 0))
             state["devices"][dev_name] = {
-                "today_count": 0,
+                **_empty_device_node(),
                 "csv_offset": dev_node.get("csv_offset", 0),
                 "csv_inode": dev_node.get("csv_inode", ""),
             }
@@ -538,10 +586,12 @@ def _aggregate(state: dict) -> dict:
     today_str = _date.today().isoformat()
     # 只有 state["today"] 确实是今天，today_count 才计入今日
     # 否则说明 JSON 是旧的（尚未被 process_data flush），旧 today_count 不展示为今日
+    hourly = {day: dict(hours) for day, hours in state.get("hourly", {}).items()}
+    today_total = 0
     if state.get("today") == today_str:
-        today_total = sum(int(d.get("today_count", 0)) for d in state.get("devices", {}).values())
-    else:
-        today_total = 0
+        for node in state.get("devices", {}).values():
+            today_total += int(node.get("today_count", 0))
+            _merge_hours(hourly, today_str, node.get("today_hourly", {}))
 
     daily = dict(state.get("daily", {}))
     monthly = dict(state.get("monthly", {}))
@@ -554,7 +604,8 @@ def _aggregate(state: dict) -> dict:
         yearly[today_str[:4]] = yearly.get(today_str[:4], 0) + today_total
         total += today_total
 
-    return {"daily": daily, "monthly": monthly, "yearly": yearly, "total": total}
+    return {"daily": daily, "monthly": monthly, "yearly": yearly, "total": total,
+            "hourly": hourly}
 
 
 def _ensure_json(json_path: str, device_id: str) -> dict:
@@ -566,27 +617,99 @@ def _ensure_json(json_path: str, device_id: str) -> dict:
         return _migrate({}, device_id)
 
 
-def _csv_signature(csv_path: str) -> str:
-    """返回 CSV "身份" 字符串，用于检测清空/重建。"""
+def _same_csv(saved: str, stat: os.stat_result, identity: str) -> bool:
+    if not saved or saved == identity:
+        return True
+    # 旧版记录为 inode-ctime-size，追加时后两项都会改变。
+    inode, sep, _ = saved.partition("-")
+    return bool(sep and inode == str(stat.st_ino))
+
+
+def _checkpoint(src, offset: int) -> int:
+    """兼容只保存已读末尾 256 字节校验值的旧游标。"""
+    start = max(0, offset - 256)
+    src.seek(start)
+    return zlib.crc32(src.read(offset - start))
+
+
+def _crc_range(src, start: int, end: int, crc: int = 0) -> int:
+    """分块计算原始字节的 CRC32，追加记录时沿用已校验的前缀值。"""
+    src.seek(start)
+    while start < end:
+        chunk = src.read(min(end - start, 1024 * 1024))
+        if not chunk:
+            raise OSError("CSV 在读取期间被截断，稍后重试")
+        crc = zlib.crc32(chunk, crc)
+        start += len(chunk)
+    return crc
+
+
+def _resume_cursor(src, stat: os.stat_result, identity: str, node: dict) -> tuple[int, int]:
+    offset = int(node.get("csv_offset", 0))
+    if not 0 < offset <= stat.st_size:
+        return 0, 0
+
+    # 原文件可沿用旧游标。跨文件沿用偏移时，前缀与末尾两项校验必须齐全。
+    same = _same_csv(node.get("csv_inode", ""), stat, identity)
+    checkpoint = node.get("csv_checkpoint")
+    expected = node.get("csv_prefix_crc")
+    if not same and (checkpoint is None or expected is None):
+        return 0, 0
+    if checkpoint is not None and _checkpoint(src, offset) != checkpoint:
+        return 0, 0
+    crc = _crc_range(src, 0, offset)
+    if expected is not None and crc != expected:
+        return 0, 0
+    return offset, crc
+
+
+def _complete_lines(src, end=None):
+    # Lua 缓冲刷出时可能只写入半个 UTF-8 字符，完整换行后再解码。
+    while end is None or src.tell() < end:
+        line = src.readline(-1 if end is None else end - src.tell())
+        if not line.endswith(b"\n"):
+            return
+        yield line.decode("utf-8")
+
+
+def _parse_entry(row):
+    if len(row) >= 2:
+        try:
+            return datetime.fromisoformat(row[0]), int(row[1])
+        except ValueError:
+            pass
+    return None
+
+
+def _prefix_hours(src, offset, today):
+    """只读已消费的完整记录。旧版可能已清理过 CSV，只补仍可确定的小时。"""
+    src.seek(0)
+    hours = {}
+    reader = csv.reader(_complete_lines(src, offset), strict=True)
     try:
-        st = os.stat(csv_path)
-        return f"{getattr(st, 'st_ino', 0)}-{int(st.st_ctime)}-{st.st_size}"
-    except OSError:
-        return ""
+        if next(reader, [])[:2] != ["timestamp", "chinese_count"]:
+            return {}
+        for row in reader:
+            entry = _parse_entry(row)
+            if entry and entry[0].date().isoformat() == today:
+                ts, count = entry
+                _add_hour(hours, f"{ts.hour:02d}", count)
+    except (csv.Error, UnicodeDecodeError):
+        # 无法解析旧前缀时，仍按原游标处理新增记录。
+        return {}
+    return hours
 
 
 # ============ 数据处理 ============
 class DataProcessor:
     """读取 CSV、累加到 JSON 的核心逻辑。线程安全。"""
 
-    _instance_lock = threading.Lock()
-    _process_lock = threading.Lock()  # 序列化 process_data，避免重入
-
     def __init__(self, csv_path: str, json_path: str, device_id: str, *, managed: bool = False):
         self.managed = managed
         self.csv_path = os.fspath(csv_path)
         self.json_path = os.fspath(json_path)
         self.device_id = device_id
+        self._empty_prefix = None
 
     # -------- 数据读取 --------
     def read_state(self) -> dict:
@@ -598,191 +721,171 @@ class DataProcessor:
 
     # -------- 增量处理 --------
     def process_data(self) -> dict:
-        """读取 CSV 增量，检测日期翻转，写回 JSON，返回最新聚合视图。"""
-        from datetime import date as _date
-        with self._process_lock, _history_lock(self.json_path):
-            if self.managed and load_config().json_path.resolve() != Path(self.json_path).resolve():
-                raise OSError("历史路径已切换，等待重载")
-            state = _ensure_json(self.json_path, self.device_id)
+        return self._process(clear=False)
 
-            # 日期翻转检测：若存储的 today != 实际今天，先 flush 昨天的计数
-            stored_today = state.get("today", "")
-            actual_today = _date.today().isoformat()
-            date_changed = bool(stored_today) and stored_today != actual_today
-            if date_changed:
-                _flush_day(state, stored_today, self.device_id)
-                state["today"] = actual_today
-            elif not stored_today:
-                state["today"] = actual_today
+    def _process(self, clear: bool) -> dict:
+        from datetime import date
+        csv_file = Path(self.csv_path)
+        pending = Path(self.csv_path + ".pending")
+        with _history_lock(self.json_path):
+            if self.managed:
+                cfg = load_config()
+                if cfg.json_path.resolve() != Path(self.json_path).resolve() or cfg.device_id != self.device_id:
+                    raise OSError("历史路径或设备名已切换，等待重载")
+            state = self.read_state()
+            day = date.today().isoformat()
+            changed = state.get("today") != day
+            if changed:
+                if state.get("today"):
+                    for device in state["devices"]:
+                        _flush_day(state, state["today"], device)
+                state["today"] = day
 
-            node = state["devices"].setdefault(self.device_id, _empty_device_node())
-
-            new_signature = _csv_signature(self.csv_path)
-            stored_signature = node.get("csv_inode", "")
-            signature_changed = bool(new_signature) and new_signature != stored_signature
-
-            if signature_changed:
-                try:
-                    if os.path.getsize(self.csv_path) < node.get("csv_offset", 0):
-                        node["csv_offset"] = 0
-                except OSError:
-                    pass
-                node["csv_inode"] = new_signature
-
-            new_entries = self._read_new_rows(node)
-            if new_entries:
-                self._apply_entries(state, node, new_entries)
-            if new_entries or signature_changed or date_changed:
-                self._write_state(state, date_changed=date_changed)
+            node = state["devices"][self.device_id]
+            if clear and csv_file.exists() and not pending.exists() and not node.get("rotated"):
+                # 新上屏写入新文件，轮换之前打开的写入器仍可完成最后一行。
+                self._consume(csv_file, state, node)
+                if node["csv_offset"] != csv_file.stat().st_size:
+                    raise ValueError("CSV 正在写入，稍后再清理")
+                csv_file.rename(pending)
+            if pending.exists():
+                if Path(self.csv_path + ".writing").exists():
+                    raise OSError("等待输入法完成 CSV 写入，下一轮继续结算")
+                self._consume(pending, state, node)
+                if node["csv_offset"] != pending.stat().st_size:
+                    raise ValueError("CSV 尾部尚未完整，保留待结算文件")
+                # 持久化旧文件的读取位置后才能删除。异常退出时可从该位置重试。
+                node["rotated"] = True
+                _atomic_json(Path(self.json_path), state)
+                pending.unlink()
+            if node.pop("rotated", False):
+                node["csv_offset"] = 0
+                node["csv_inode"] = ""
+                node.pop("csv_checkpoint", None)
+                node.pop("csv_prefix_crc", None)
+                changed = True
+            if clear and not csv_file.exists():
+                csv_file.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(dir=csv_file.parent) as header:
+                    header.write(b"timestamp,chinese_count,text\n")
+                    header.flush()
+                    try:
+                        os.link(header.name, csv_file)
+                    except FileExistsError:
+                        pass  # Lua 已创建新文件
+            changed = self._consume(csv_file, state, node) or changed
+            if changed or not os.path.exists(self.json_path):
+                _atomic_json(Path(self.json_path), state)
             agg = _aggregate(state)
-            if new_entries:
-                bus.emit(agg)
-            return agg
+        if changed or clear:
+            bus.emit(agg)
+        return agg
 
-    def _read_new_rows(self, node: dict) -> list[tuple[datetime, int]]:
-        """从 node['csv_offset'] 开始读，返回 (timestamp, count) 列表，并更新 offset。"""
-        if not os.path.exists(self.csv_path):
-            return []
-
-        entries: list[tuple[datetime, int]] = []
-        # 用二进制定位 + 文本解析，规避换行符差异
-        with safe_file(self.csv_path, "r") as f:
-            offset = int(node.get("csv_offset", 0))
-            # 如果还没读过文件，跳过 header 行
-            if offset == 0:
-                header = f.readline()
-                if not header:
-                    node["csv_offset"] = f.tell()
-                    return []
-                if header.strip().split(",")[:2] != ["timestamp", "chinese_count"]:
-                    # header 不对，按 0 重置（兼容老格式 "timestamp","chinese_count"）
-                    if header.strip().replace('"', "").split(",")[:2] != ["timestamp", "chinese_count"]:
-                        return []
-                offset = f.tell()
-            else:
-                f.seek(offset)
-
-            for line in f:
-                line = line.rstrip("\r\n")
-                if not line:
-                    continue
-                # 兼容两种格式：带引号的旧版 和 不带引号的新版
-                parts = next(csv.reader([line]))
-                if len(parts) < 2:
-                    continue
-                try:
-                    ts = datetime.fromisoformat(parts[0])
-                    cnt = int(parts[1])
-                except (ValueError, TypeError):
-                    continue
-                entries.append((ts, cnt))
-            node["csv_offset"] = f.tell()
-        return entries
+    def _consume(self, path: Path, state: dict, node: dict) -> bool:
+        try:
+            src = path.open("rb")
+        except FileNotFoundError:
+            return False
+        with src:
+            # 身份、大小和内容必须来自同一打开的文件，避免路径被中途替换。
+            stat = os.fstat(src.fileno())
+            birth = getattr(stat, "st_birthtime_ns", 0)
+            identity = f"{stat.st_dev}:{stat.st_ino}:{birth}"
+            start, prefix_crc = _resume_cursor(src, stat, identity, node)
+            backfilled = False
+            if start > 0 and node.get("today_count", 0) > 0 and not node.get("today_hourly"):
+                # 仅在内存记住无可回填记录的游标，避免轮询反复扫描或写盘。
+                prefix = (identity, start, prefix_crc, state["today"])
+                if prefix != self._empty_prefix:
+                    hours = _prefix_hours(src, start, state["today"])
+                    if hours:
+                        node["today_hourly"] = hours
+                        backfilled = True
+                    else:
+                        self._empty_prefix = prefix
+            offset = start
+            src.seek(start)
+            entries = []
+            reader = csv.reader(_complete_lines(src), strict=True)
+            try:
+                for row in reader:
+                    if offset == 0 and row[:2] != ["timestamp", "chinese_count"]:
+                        raise ValueError("CSV 表头无效，保留原始记录")
+                    header = offset == 0
+                    offset = src.tell()
+                    if not header and (entry := _parse_entry(row)):
+                        entries.append(entry)
+            except csv.Error:
+                # 带换行的明文字段可能还未写完，保留上一条完整记录的偏移。
+                if src.tell() < stat.st_size:
+                    raise
+            if not offset:
+                return False  # 表头尚未写完，保留旧游标。
+            cursor = {
+                "csv_inode": identity,
+                "csv_offset": offset,
+                "csv_checkpoint": _checkpoint(src, offset),
+                "csv_prefix_crc": _crc_range(src, start, offset, prefix_crc),
+            }
+        changed = any(node.get(key) != value for key, value in cursor.items())
+        node.update(cursor)
+        self._apply_entries(state, node, entries)
+        return changed or bool(entries) or backfilled
 
     def _apply_entries(self, state: dict, node: dict, entries: list[tuple[datetime, int]]) -> None:
         """今天的字 → today_count；过去日期的字（app 跨夜未开）→ 历史。"""
         today_str = state.get("today", "")
         for ts, cnt in entries:
             day = ts.strftime("%Y-%m-%d")
+            hour = f"{ts.hour:02d}"
             if day == today_str:
                 node["today_count"] = node.get("today_count", 0) + cnt
+                _add_hour(node["today_hourly"], hour, cnt)
             else:
-                _add_to_historical(state, day, cnt)
+                _add_to_historical(state, day, cnt, hour_str=hour)
 
-    def _write_state(self, state: dict, date_changed: bool = False) -> None:
-        """读-改-写并原子替换，避免和其他进程或路径切换竞态。"""
-        try:
-            on_disk = json.loads(Path(self.json_path).read_text(encoding="utf-8"))
-        except (FileNotFoundError, json.JSONDecodeError):
-            on_disk = {}
-        merged = self._merge_states(on_disk, state, owner=self.device_id, date_changed=date_changed)
-        _atomic_json(Path(self.json_path), merged)
-
-    @staticmethod
-    def _merge_states(on_disk: dict, ours: dict, owner: str, date_changed: bool = False) -> dict:
-        """v3 合并：历史数据取 max（CRDT 安全），自己设备节点用内存版，其他设备节点用磁盘版。"""
-        if on_disk.get("schema") != SCHEMA_VERSION:
-            on_disk = _migrate(on_disk, owner)
-        result = {
-            "schema": SCHEMA_VERSION,
-            "today": ours.get("today", on_disk.get("today", "")),
-            "daily": dict(on_disk.get("daily", {})),
-            "monthly": dict(on_disk.get("monthly", {})),
-            "yearly": dict(on_disk.get("yearly", {})),
-            "total": int(on_disk.get("total", 0)),
-            "devices": dict(on_disk.get("devices", {})),
-        }
-        # 历史数据：ours 已经在 on_disk 基础上累加，直接用 max 安全合并
-        for key in ("daily", "monthly", "yearly"):
-            for k, v in ours.get(key, {}).items():
-                result[key][k] = max(result[key].get(k, 0), int(v))
-        result["total"] = max(result["total"], int(ours.get("total", 0)))
-        # 跨天且磁盘还是旧日期：顺手把其他设备的 today_count 也结算进历史并清零
-        if date_changed and on_disk.get("today") != ours.get("today"):
-            disk_today = on_disk.get("today", "")
-            if disk_today:
-                for dev_id, dev_node in result["devices"].items():
-                    if dev_id == owner:
-                        continue
-                    cnt = int(dev_node.get("today_count", 0))
-                    if cnt > 0:
-                        _add_to_historical(result, disk_today, cnt)
-                        dev_node["today_count"] = 0
-        # 自己的设备节点用内存版本
-        my_node = ours.get("devices", {}).get(owner)
-        if my_node is not None:
-            result["devices"][owner] = my_node
-        return result
-
-    # -------- 清空 CSV --------
     def clear_csv(self) -> bool:
         try:
-            with _history_lock(self.json_path):
-                if self.managed and load_config().json_path.resolve() != Path(self.json_path).resolve():
-                    raise OSError("历史路径已切换，等待重载")
-            with safe_file(self.csv_path, "w") as f:
-                f.write("timestamp,chinese_count,text\n")
-            with safe_file(self.json_path, "r+") as f:
-                state = json.load(f)
-                if state.get("schema") != SCHEMA_VERSION:
-                    state = _migrate(state, self.device_id)
-                node = state["devices"].setdefault(self.device_id, _empty_device_node())
-                node["csv_offset"] = 0
-                node["csv_inode"] = _csv_signature(self.csv_path)
-                # today_count 保留：CSV 清空不等于撤销今天已统计的字数
-                f.seek(0)
-                json.dump(state, f, indent=2, ensure_ascii=False)
-                f.truncate()
-            bus.emit(_aggregate(state))
+            self._process(clear=True)
             return True
-        except Exception as e:
+        except (OSError, ValueError, csv.Error, portalocker.LockException) as e:
             print(f"[wc_core] 清空 CSV 失败: {e}")
             return False
 
 
-def rename_device(json_path: str, old_id: str, new_id: str) -> None:
-    """把历史 JSON 里的设备节点从 old_id 重命名为 new_id，避免改名后双重计数。
-
-    若 new_id 已存在（曾用过该名），则保留 new_id 节点，删除 old_id 节点。
-    """
+def rename_device(json_path: str, old_id: str, new_id: str, *, snapshot: dict | None = None) -> None:
+    """合并当天统计并沿用本机游标。新路径先在快照中更名，再独占发布。"""
     if old_id == new_id:
         return
-    try:
-        with safe_file(json_path, "r+") as f:
-            state = json.load(f)
-            devices = state.get("devices", {})
-            if old_id not in devices:
+    with _history_lock(json_path):
+        path = Path(json_path)
+        if snapshot is None:
+            if not path.exists():
                 return
-            if new_id not in devices:
-                devices[new_id] = devices.pop(old_id)
-            else:
-                del devices[old_id]
-            state["devices"] = devices
-            f.seek(0)
-            json.dump(state, f, indent=2, ensure_ascii=False)
-            f.truncate()
-    except Exception as e:
-        print(f"[wc_core] 设备节点重命名失败: {e}")
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            # _migrate 会补齐当前设备，先检查旧名以免重试时创建空节点。
+            if old_id not in raw.get("devices", {}):
+                return
+            state = _migrate(raw, old_id)
+        else:
+            state = snapshot
+        devices = state["devices"]
+        old = devices.pop(old_id)
+        if new_id not in devices:
+            devices[new_id] = old
+        else:
+            new = devices[new_id]
+            new["today_count"] = int(new.get("today_count", 0)) + int(old.get("today_count", 0))
+            for hour, count in old["today_hourly"].items():
+                _add_hour(new["today_hourly"], hour, count)
+            if int(old.get("csv_offset", 0)) > 0 or old.get("rotated"):
+                # 游标作为整体替换，避免把目标节点的校验值或轮换状态套在旧偏移上。
+                for key in ("csv_offset", "csv_inode", "csv_checkpoint", "csv_prefix_crc", "rotated"):
+                    if key in old:
+                        new[key] = old[key]
+                    else:
+                        new.pop(key, None)
+        _atomic_json(path, state, exclusive=snapshot is not None)
 
 
 # ============ 定时器：不再依赖 schedule，避免 1 小时步长导致的延迟 ============
