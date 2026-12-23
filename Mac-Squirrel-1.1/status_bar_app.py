@@ -36,7 +36,7 @@ DEVICE_ID = config.device_id
 # 设为 False 可完全依赖 watchdog，节省 0.011% CPU（几乎无感）
 ENABLE_POLLER = True
 
-processor = DataProcessor(CSV_FILE, JSON_FILE, DEVICE_ID)
+processor = DataProcessor(CSV_FILE, JSON_FILE, DEVICE_ID, managed=True)
 
 
 def _reload_globals_from_config():
@@ -62,7 +62,7 @@ def _reload_globals_from_config():
     config = new_cfg
     if paths_changed:
         JSON_FILE, CSV_FILE, DEVICE_ID = new_json, new_csv, new_dev
-        processor = DataProcessor(CSV_FILE, JSON_FILE, DEVICE_ID)
+        processor = DataProcessor(CSV_FILE, JSON_FILE, DEVICE_ID, managed=True)
         print(f"[config] 路径热重载: json={JSON_FILE}, csv={CSV_FILE}, device={DEVICE_ID}")
     if schedule_changed:
         print(f"[config] 定时清理设置变更: enabled={new_cfg.auto_clear_csv}, "
@@ -178,13 +178,18 @@ class ConfigHandler(FileSystemEventHandler):
             return False
 
     def on_modified(self, event):
-        if event.is_directory or not self._is_target(event.src_path):
+        path = getattr(event, "dest_path", None) or event.src_path
+        if event.is_directory or not self._is_target(path):
             return
         now = time.time()
         if now - self.last_trigger > 0.5:
             self.last_trigger = now
             print(f"[config] 检测到 config.json 修改 @ {datetime.now().strftime('%H:%M:%S')}")
-            self.app.on_config_changed()
+            from PyObjCTools import AppHelper
+            AppHelper.callAfter(self.app.on_config_changed)
+
+    def on_moved(self, event):
+        self.on_modified(event)
 
     def on_created(self, event):
         # 设置窗口可能是先 delete 再 create（atomic write），所以 create 也要处理
