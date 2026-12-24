@@ -34,8 +34,9 @@ _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 from wc_core import (  # noqa: E402
-    DataProcessor, app_support_dir, bus, load_config, rename_device, safe_file, schedule_daily,
+    DataProcessor, app_support_dir, bus, load_config, safe_file, schedule_daily,
 )
+from status_bar_heatmap import WEEKDAYS, build_day_snapshot
 
 # ========== 加载配置 ==========
 config = load_config()
@@ -174,6 +175,7 @@ class Theme:
     #   10000+  → 紫色（爆字）
     HEAT_SCALE = ["#23262F", "#172E4E", "#173D70", "#1558A8", "#2488FF", "#7B24FF"]
     HEAT_THRESHOLDS = [0, 1999, 3999, 5999, 9999]   # <= 这些边界对应上面 1..5 档
+    HOUR_SCALE = ("#38506B", "#337BCC", "#3596F6", "#53B5FF", "#95DDFF")
 
     FONT_TITLE = ("PingFang SC", 18, "bold")
     FONT_LABEL = ("PingFang SC", 11)
@@ -216,7 +218,7 @@ def _enumerate_month_days(month_key: str) -> list[str]:
 
 
 class HistoryWindow(tk.Toplevel):
-    """历史记录窗口：年度统计（热力图）+ 月度统计（日历视图）两个 tab。"""
+    """历史记录窗口：年度热力图、月度日历与日度分时图。"""
 
     # 热力图参数
     CELL = 13
@@ -246,8 +248,11 @@ class HistoryWindow(tk.Toplevel):
         today = date.today()
         self._year = today.year if today.year in self._all_years else max(self._all_years)
         self._month_key = today.strftime("%Y-%m")
+        self._day = today
+        self._day_snapshot = None
+        self._day_plot = None
+        self._hover_hour = None
 
-        # 构建两个 tab
         self._build_tabs()
         self._render_year(self._year)
         self._render_month(self._month_key)
@@ -295,19 +300,23 @@ class HistoryWindow(tk.Toplevel):
         self._tab_year_btn = self._make_tab_button(tab_bar, "年度统计", lambda: self._switch_tab("year"))
         self._tab_year_btn.pack(side="left", padx=(0, 8))
         self._tab_month_btn = self._make_tab_button(tab_bar, "月度统计", lambda: self._switch_tab("month"))
-        self._tab_month_btn.pack(side="left")
+        self._tab_month_btn.pack(side="left", padx=(0, 8))
+        self._tab_day_btn = self._make_tab_button(tab_bar, "日度统计", lambda: self._switch_tab("day"))
+        self._tab_day_btn.pack(side="left")
 
-        # 两个 tab 内容容器（堆叠用 grid + raise/lower）
+        # 堆叠内容容器
         self._tab_frames = {}
         wrap = tk.Frame(self, bg=Theme.BG)
         wrap.pack(fill="both", expand=True)
         self._tab_frames["year"] = tk.Frame(wrap, bg=Theme.BG)
         self._tab_frames["month"] = tk.Frame(wrap, bg=Theme.BG)
+        self._tab_frames["day"] = tk.Frame(wrap, bg=Theme.BG)
         for f in self._tab_frames.values():
             f.place(relwidth=1, relheight=1)
 
         self._build_year_tab(self._tab_frames["year"])
         self._build_month_tab(self._tab_frames["month"])
+        self._build_day_tab(self._tab_frames["day"])
 
         self._current_tab = "year"
         self._switch_tab("year")
@@ -326,14 +335,18 @@ class HistoryWindow(tk.Toplevel):
         return frame
 
     def _switch_tab(self, name: str):
+        self._clear_hour_hover()
         # 高亮当前 tab
-        for tab, btn in (("year", self._tab_year_btn), ("month", self._tab_month_btn)):
+        for tab, btn in (("year", self._tab_year_btn), ("month", self._tab_month_btn),
+                         ("day", self._tab_day_btn)):
             color = Theme.ACCENT if tab == name else Theme.SURFACE
             fg = "#0F1218" if tab == name else Theme.TEXT
             btn.config(bg=color)
             btn._label.config(bg=color, fg=fg)
         self._current_tab = name
         self._tab_frames[name].tkraise()
+        if name == "day":
+            self._render_day()
 
     # ============ 年度 tab ============
     def _build_year_tab(self, parent):
@@ -362,6 +375,7 @@ class HistoryWindow(tk.Toplevel):
         )
         self.canvas.pack()
         self.canvas.bind("<Motion>", self._on_canvas_motion)
+        self.canvas.bind("<Button-1>", self._on_year_click)
         self.canvas.bind("<Leave>", lambda _e: self._hide_tooltip())
 
         # 月度折线图 — 占满剩余垂直空间
@@ -412,6 +426,7 @@ class HistoryWindow(tk.Toplevel):
             cursor="hand2", padx=12, pady=2,
         )
         label.pack()
+        frame._label = label
         for w in (frame, label):
             w.bind("<Enter>", lambda _e: (frame.config(bg=Theme.SURFACE_HI),
                                             label.config(bg=Theme.SURFACE_HI)))
@@ -791,9 +806,168 @@ class HistoryWindow(tk.Toplevel):
         # 字数：居中、小字
         tk.Label(inner, text=count_text, bg=bg, fg=count_fg,
                  font=("PingFang SC", 11)).pack()
+        if count is not None:
+            for widget in (frame, inner, *inner.winfo_children()):
+                widget.config(cursor="hand2")
+                widget.bind("<Button-1>", lambda _e: self._show_day(day))
         return frame
 
-    # ============ Tooltip（年度 tab 用）============
+    # ============ 日度 tab ============
+    def _on_year_click(self, event):
+        for item in self.canvas.find_overlapping(event.x, event.y, event.x, event.y):
+            info = self._cell_lookup.get(item)
+            if info and info[1] is not None:
+                self._show_day(date.fromisoformat(info[0]))
+                return
+
+    def _show_day(self, day):
+        if day <= date.today():
+            self._day = day
+            self._switch_tab("day")
+
+    def _build_day_tab(self, parent):
+        bar = tk.Frame(parent, bg=Theme.BG)
+        bar.pack(fill="x", padx=24, pady=(16, 12))
+        self.lbl_day_title = tk.Label(bar, bg=Theme.BG, fg=Theme.TEXT, font=Theme.FONT_TITLE)
+        self.lbl_day_title.pack(side="left")
+        nav = tk.Frame(bar, bg=Theme.BG)
+        nav.pack(side="right")
+        self.btn_prev_day = self._make_nav_button(
+            nav, "‹", lambda: self._show_day(self._day - timedelta(days=1)))
+        self.btn_prev_day.pack(side="left")
+        self._make_nav_button(nav, "今天", lambda: self._show_day(date.today())).pack(side="left", padx=6)
+        self.btn_next_day = self._make_nav_button(
+            nav, "›", lambda: self._show_day(self._day + timedelta(days=1)))
+        self.btn_next_day.pack(side="left")
+
+        self.lbl_day_summary = tk.Label(parent, bg=Theme.BG, fg="#A6C4E6", font=Theme.FONT_LABEL)
+        self.lbl_day_summary.pack(side="bottom", padx=24, pady=(12, 20), anchor="w")
+        self.day_canvas = tk.Canvas(parent, bg="#15243A", bd=0, highlightthickness=1,
+                                    highlightbackground="#294361")
+        self.day_canvas.pack(fill="both", expand=True, padx=24)
+        self.day_canvas.bind("<Configure>", lambda _e: self._draw_day_chart())
+        self.day_canvas.bind("<Motion>", self._on_day_motion)
+        self.day_canvas.bind("<Leave>", lambda _e: self._clear_hour_hover())
+
+    def _render_day(self, aggregate=None):
+        if aggregate is None:
+            try:
+                aggregate = processor.aggregate()
+            except Exception as exc:
+                messagebox.showerror("错误", f"加载数据失败: {exc}")
+                return
+        data = build_day_snapshot(aggregate["daily"], aggregate.get("hourly", {}), self._day)
+        if data == self._day_snapshot:
+            return
+        self._day_snapshot = data
+        d = data.day
+        title = f"{d.year} 年 {d.month} 月 {d.day} 日 周{WEEKDAYS[d.weekday()]}  ·  {data.total:,} 字"
+        self.lbl_day_title.config(text=title)
+        self.btn_next_day._label.config(fg=Theme.TEXT_DIM if d == data.today else Theme.TEXT,
+                                        cursor="arrow" if d == data.today else "hand2")
+        peak = (f"{data.bars[data.peak_hour].interval}（{data.peak_count:,} 字）"
+                if data.has_hourly_data else "—")
+        summary = (f"活跃 {data.active_hours} 小时     ·     峰值 {peak}     ·     "
+                   f"活跃时均 {data.active_average:,.0f} 字")
+        self.lbl_day_summary.config(text="" if data.legacy_message else summary)
+        self._draw_day_chart()
+
+    def _draw_day_chart(self):
+        data = self._day_snapshot
+        if data is None:
+            return
+        canvas = self.day_canvas
+        self._day_plot = None
+        self._clear_hour_hover()
+        canvas.delete("all")
+        width, height = canvas.winfo_width(), canvas.winfo_height()
+        if width < 100 or height < 100:
+            return
+        if data.legacy_message:
+            canvas.create_text(width / 2, height / 2, text=data.legacy_message,
+                               fill="#A6C4E6", font=("PingFang SC", 14))
+            return
+
+        left, right, top, bottom = 68, width - 23, 48, height - 49
+        pitch = (right - left) / 24
+        self._day_plot = left, top, bottom, pitch
+        maximum = data.axis_max
+        divisions = 4 if maximum % 4 == 0 else 2
+        for i in range(divisions + 1):
+            y = bottom - (bottom - top) * i / divisions
+            canvas.create_line(left, y, right, y, fill="#334C68", dash=(4, 5) if i else ())
+            canvas.create_text(left - 12, y, anchor="e", text=f"{maximum * i // divisions:,}",
+                               fill="#99B7DA", font=Theme.FONT_LABEL)
+        previous_label = None
+        for bar in data.bars:
+            x = left + (bar.hour + .5) * pitch
+            half = min(22, pitch * .31)
+            color = Theme.HOUR_SCALE[4 if bar.is_peak else min(bar.level, 3)]
+            canvas.create_text(x, bottom + 24, text=f"{bar.hour:02d}", font=Theme.FONT_LABEL,
+                               fill="#637F9D" if bar.is_future else "#AAC7E7")
+            if bar.is_current:
+                canvas.create_oval(x - 2, bottom + 8, x + 2, bottom + 12, fill="#6FC6FF", outline="")
+            if not bar.count:
+                canvas.create_line(x - half, bottom - 1, x + half, bottom - 1,
+                                   fill="#273952" if bar.is_future else color, width=3, capstyle="round")
+                continue
+            h = max(3, round((bottom - top) * bar.count / maximum))
+            y = bottom - h
+            self._draw_hour_bar(bar.hour, x, half, y, h, color)
+            label = canvas.create_text(x, y - 13, text=f"{bar.count:,}", font=Theme.FONT_SMALL,
+                                       fill=color if bar.is_peak else "#C3DBF5")
+            box = canvas.bbox(label)
+            if (previous_label and box[0] < previous_label[2] + 3
+                    and box[1] < previous_label[3] + 2 and box[3] > previous_label[1] - 2):
+                # 交错排布宽数字，前一项已在上排时回到下排，避免连续向上移出画布。
+                shift = previous_label[1] - box[3] - 2
+                if box[1] + shift < 4:
+                    shift = previous_label[3] - box[1] + 2
+                canvas.move(label, 0, shift)
+            previous_label = canvas.bbox(label)
+
+    def _draw_hour_bar(self, hour, x, half, y, height, color):
+        # Tk Canvas 无渐变填充，用等高色带从柱顶过渡到蓝色基底。
+        rgb = tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
+        bands = min(height, 32)
+        for i in range(bands):
+            ratio = i / bands
+            fill = "#%02x%02x%02x" % tuple(
+                round(a + (b - a) * ratio * .65) for a, b in zip(rgb, (12, 84, 184)))
+            self.day_canvas.create_rectangle(x - half, y + round(height * i / bands),
+                                             x + half, y + round(height * (i + 1) / bands),
+                                             fill=fill, outline="", tags=f"bar_{hour}")
+
+    def _clear_hour_hover(self):
+        self.day_canvas.delete("hour_hover")
+        self._hover_hour = None
+        self._hide_tooltip()
+
+    def _on_day_motion(self, event):
+        data = self._day_snapshot
+        if self._day_plot is None:
+            return
+        left, top, bottom, pitch = self._day_plot
+        hour = int((event.x - left) // pitch)
+        if not (0 <= hour < 24 and top <= event.y <= bottom):
+            self._clear_hour_hover()
+            return
+        bar = data.bars[hour]
+        if hour != self._hover_hour:
+            canvas = self.day_canvas
+            canvas.delete("hour_hover")
+            x = left + hour * pitch
+            canvas.create_rectangle(x + 1, top - 6, x + pitch - 1, bottom + 4,
+                                    fill="#234066", outline="#488BCD", tags="hour_hover")
+            canvas.tag_lower("hour_hover")
+            if bar.count:
+                canvas.create_rectangle(*canvas.bbox(f"bar_{hour}"),
+                                        outline="#A0DCFF", width=2, tags="hour_hover")
+            self._hover_hour = hour
+        text = f"{bar.interval}\n{bar.count:,} 字（占当日 {bar.share:.1%}）"
+        self._show_tooltip(event.x_root + 14, event.y_root + 14, text)
+
+    # ============ Tooltip ============
     def _on_canvas_motion(self, event):
         item = self.canvas.find_closest(event.x, event.y)
         if not item:
@@ -1247,8 +1421,7 @@ class SettingsWindow(tk.Toplevel):
         ):
             return
 
-        # 写配置（记录旧 device_id，用于保存后重命名 JSON 节点）
-        old_device_id = self._cfg.device_id
+        # save_config 在锁内处理本机更名，切换到已有文件时保留其中的所有设备。
         try:
             self._save_config({
                 "json_path": new_json,
@@ -1264,11 +1437,7 @@ class SettingsWindow(tk.Toplevel):
             messagebox.showerror("错误", f"保存失败: {e}", parent=self)
             return
 
-        # 设备名变更：把 JSON 里的旧节点重命名，并热更新 processor
-        new_device_id = load_config().device_id
-        if old_device_id != new_device_id:
-            rename_device(str(target), old_device_id, new_device_id)
-            processor.device_id = new_device_id
+        processor.device_id = load_config().device_id
 
         # 同步明文开关到 Lua 文件
         ok, msg = self._sync_lua(bool(self.var_plaintext.get()))
@@ -1290,7 +1459,7 @@ class SettingsWindow(tk.Toplevel):
 
 # ========== 主界面 ==========
 class Application(tk.Tk):
-    def __init__(self):
+    def __init__(self, read_only: bool = False):
         super().__init__()
         self.title("字数统计")
         self.configure(bg=Theme.BG)
@@ -1307,16 +1476,16 @@ class Application(tk.Tk):
 
         self._build_ui()
 
-        # 启动前先把积压的 CSV 处理一次
-        processor.process_data()
-        self._refresh_display()
-
-        # 订阅数据更新（来自 wc_core 的 bus）
-        bus.subscribe(self._on_data_update)
-
         self._start_signal_checker()
-        self._start_file_monitor()
-        self._start_scheduler()
+        if read_only:
+            # 由菜单栏启动时只查看统计，避免同时启动第二组写入和清理任务。
+            self._poll_display()
+        else:
+            processor.process_data()
+            self._refresh_display()
+            bus.subscribe(self._on_data_update)
+            self._start_file_monitor()
+            self._start_scheduler()
         self._bind_exit()
 
     # -------- UI --------
@@ -1434,6 +1603,10 @@ class Application(tk.Tk):
         frame._set_text = lambda t: label.config(text=t)
         return frame
 
+    def _poll_display(self):
+        self._refresh_display()
+        self.after(1500, self._poll_display)
+
     def _refresh_display(self):
         try:
             agg = processor.aggregate()
@@ -1448,6 +1621,9 @@ class Application(tk.Tk):
         self._stat_values["yearly"].config(
             text=f"{agg['yearly'].get(now.strftime('%Y'), 0):,}")
         self._stat_values["total"].config(text=f"{agg['total']:,}")
+        for window in self.winfo_children():
+            if isinstance(window, HistoryWindow) and window._current_tab == "day":
+                window._render_day(agg)
         if not self.speed_tester.active:
             self._speed_value.config(
                 text=self.speed_tester.last_speed_label, fg=Theme.TEXT,
@@ -1556,8 +1732,8 @@ class Application(tk.Tk):
 
         def clear_csv_daily():
             try:
-                processor.process_data()
-                processor.clear_csv()
+                if not processor.clear_csv():
+                    raise OSError("CSV 清理未完成")
                 print(f"[{datetime.now()}] CSV 已清空")
             except Exception as e:
                 print(f"[scheduler] 清空失败: {e}")
@@ -1597,7 +1773,6 @@ class Application(tk.Tk):
     # -------- 外部可调用 --------
     @staticmethod
     def clear_csv() -> bool:
-        processor.process_data()
         return processor.clear_csv()
 
 
