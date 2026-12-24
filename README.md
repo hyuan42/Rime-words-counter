@@ -3,8 +3,6 @@
 # 叠甲声明XD
 我不是程序员，只是一名完全0代码经验的设计师，非常的草台班子。
 
-本项目v1.0所有代码全由DeepSeek对话调整出来，v1.1（当前版本）借由cursor，用Claude实现。
-
 为什么把这个放在最前面说呢？因为诸位运行时，如果出了什么BUG，我大概率也不知道咋回事🤣。只能劳烦大家根据自身的设备环境，上传脚本文件+发送错误代码到AI解决——我也是这么做的。
 
 提issue也可以的，将运行日志的报错代码贴上来（不一定能修好就是了）。
@@ -12,7 +10,7 @@
 # Rime-words-counter简介
 Rime-words-counter是一款用于Rime输入法进行统计字数的脚本，按天/月/年/总这几个时间维度统计历史数据，亦可以进行输入测速。
 
-本仓库提供Mac-鼠须管、Win-小狼毫的打包版本，开箱即用。
+本仓库提供Mac-鼠须管、Win-小狼毫的打包版本，放好LUA之后即可开始使用。
 
 #### 功能特性
 
@@ -24,18 +22,19 @@ Rime-words-counter是一款用于Rime输入法进行统计字数的脚本，按�
 
 # 效果预览
 ### Mac端 - 鼠须管
-在系统顶部状态栏 (menus bar)显示今日输入的字数，可以打开详细数据，进行测速、查看历史数据等操作。
+在系统顶部状态栏 (menus bar)显示今日输入的字数，点击可展示热力预览图，点击【打开详细数据】可进行测速、查看过往详细历史数据等操作。
 
-![image](https://github.com/hyuan42/Rime-words-counter/blob/main/预览图/Pasted%20image%2020260629154801.png?raw=true)
+![image](https://raw.githubusercontent.com/hyuan42/Rime-words-counter/refs/heads/main/%E9%A2%84%E8%A7%88%E5%9B%BE/20261224102321.jpg)
 ### Windows端 - 小狼毫
 在桌面生成一个悬浮窗口，显示今日输入的字数。
 
 同时在系统托盘生成图标 (蓝底+字的icon)，可通过图标切换显示悬浮窗口、打开详细数据，进行测速、查看历史数据等操作。
 
 ![image](https://github.com/hyuan42/Rime-words-counter/blob/main/预览图/Pasted%20image%2020260629141852.png?raw=true)
-### 按年/月查看历史数据记录-趋势-热力图
+### 按年/月/日查看历史数据记录-趋势-热力图
 ![image](https://raw.githubusercontent.com/hyuan42/Rime-words-counter/refs/heads/main/%E9%A2%84%E8%A7%88%E5%9B%BE/Pasted%20image%2020260629141630.png)
 ![image](https://raw.githubusercontent.com/hyuan42/Rime-words-counter/refs/heads/main/%E9%A2%84%E8%A7%88%E5%9B%BE/Pasted%20image%2020260629154440.png)
+![image](https://raw.githubusercontent.com/hyuan42/Rime-words-counter/refs/heads/main/%E9%A2%84%E8%A7%88%E5%9B%BE/20261224102138.jpg)
 ### 明文版Vs字数版
 默认字数版，可通过“设置”开启明文版。
 - 字数版：只记录上屏的字数到csv，不记录明文，隐私性更好。
